@@ -1,5 +1,5 @@
 # Orion Ascended
-
+[![Version](https://img.shields.io/badge/v4.11.7-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://github.com/nyxxbit/discord-quest-completer/releases/latest)
 [![License](https://img.shields.io/badge/MIT-green?style=for-the-badge)](LICENSE)
 
 Completes Discord Quests without playing them. It reads the quests you're eligible for, tells Discord you're doing the thing the quest asks for, and waits for Discord to credit the progress.

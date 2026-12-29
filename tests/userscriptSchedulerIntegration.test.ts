@@ -22,7 +22,7 @@ const start = src.indexOf("    const createSchedulerLane = ");
 const end = src.indexOf("\n    main().catch", start);
 assert.ok(start >= 0 && end > start, "userscript orchestration markers changed");
 const mainSource = src.slice(start, end);
-function fixture(quests: Quest[], selected = quests.map(q => q.id), randomDelay = false) {
+function fixture(quests: Quest[], selected = quests.map(q => q.id), randomDelay = false, autoEnroll = false) {
     const state = { suspended: false, blocked: false, shutdowns: 0 };
     const store = { quests: new Map(quests.map(q => [q.id, q])) };
     const tasks = new Map<string, any>();
@@ -53,7 +53,7 @@ function fixture(quests: Quest[], selected = quests.map(q => q.id), randomDelay 
                 logs.push({ message, level });
                 if (level === "err") errors.push(message);
             },
-            async showQuestPicker() { return { selectedQuests: new Set(selected), autoEnroll: false, autoClaim: false, playSound: false, randomDelay }; },
+            async showQuestPicker() { return { selectedQuests: new Set(selected), autoEnroll, autoClaim: false, playSound: false, randomDelay }; },
         },
         loadModules: () => true,
         Mods: { QuestStore: store },
@@ -125,24 +125,66 @@ test("userscript rescans selected quests during a live batch without exceeding i
         assert.deepEqual(h.errors, []);
     } finally { await h.dispose(); }
 });
-for (const restriction of ["suspended", "blocked"] as const) {
-    test(`userscript dispatch stops scheduling on a new ${restriction} state`, async () => {
-        const h = fixture([fakeQuest("first", "game"), fakeQuest("queued", "game")]);
-        try {
-            await flush();
-            assert.deepEqual(h.workers.map(w => w.id), ["first"]);
-            h.state[restriction] = true;
-            h.workers[0].finish();
+test("userscript plays the quests of one game together in its single slot", async () => {
+    const qs = [fakeQuest("a1", "game", true, "A"), fakeQuest("b1", "game", true, "B"), fakeQuest("a2", "game", false, "A"), fakeQuest("a3", "game", false, "A")];
+    const h = fixture(qs);
+    try {
+        await flush();
+        assert.deepEqual(h.workers.map(w => w.id), ["a1"]);
+        qs[2].userStatus = { enrolledAt: "2026-01-01" };
+        for (let n = 0; n < 3; n++) await h.advance();
+        assert.deepEqual(h.workers.map(w => w.id), ["a1", "a2"], "accepted mid-session, it must not wait for the slot");
+        h.workers[0].finish();
+        for (let n = 0; n < 3; n++) await h.advance(1500);
+        assert.deepEqual(h.workers.map(w => w.id), ["a1", "a2"], "the slot is taken until the last quest is out");
+        h.workers[1].finish();
+        await flush();
+        assert.deepEqual(h.workers.map(w => w.id), ["a1", "a2", "b1"]);
+        qs[3].userStatus = { enrolledAt: "2026-01-01" };
+        for (let n = 0; n < 3; n++) await h.advance();
+        assert.deepEqual(h.workers.map(w => w.id), ["a1", "a2", "b1"], "the session of A is over, so this one queues for a slot");
+        h.workers[2].finish();
+        await flush();
+        assert.deepEqual(h.workers.map(w => w.id), ["a1", "a2", "b1", "a3"]);
+        assert.deepEqual(h.errors, []);
+    } finally { await h.dispose(); }
+});
+test("userscript dispatch stops scheduling on a new suspended state", async () => {
+    const h = fixture([fakeQuest("first", "game"), fakeQuest("queued", "game")]);
+    try {
+        await flush();
+        assert.deepEqual(h.workers.map(w => w.id), ["first"]);
+        h.state.suspended = true;
+        h.workers[0].finish();
+        await flush();
+        await h.advance(1500);
+        assert.deepEqual(h.workers.map(w => w.id), ["first"]);
+        assert.deepEqual(h.requests, []);
+        await h.advance(2500);
+        assert.equal(h.runtime.running, false);
+        assert.equal(h.state.shutdowns, 1);
+    } finally { await h.dispose(); }
+});
+test("userscript lets accepted quests finish through an enrollment block", async () => {
+    const q = [fakeQuest("first", "game"), fakeQuest("accepted", "game"), fakeQuest("new", "game", false)];
+    const h = fixture(q, undefined, false, true);
+    try {
+        await flush();
+        assert.deepEqual(h.workers.map(w => w.id), ["first"]);
+        h.state.blocked = true; // lands mid-run, with both other quests already queued
+        for (const n of [0, 1]) {
+            q[n].userStatus = { ...q[n].userStatus, completedAt: "2026-01-01" };
+            h.workers[n].finish();
             await flush();
             await h.advance(1500);
-            assert.deepEqual(h.workers.map(w => w.id), ["first"]);
-            assert.deepEqual(h.requests, []);
-            await h.advance(2500);
-            assert.equal(h.runtime.running, false);
-            assert.equal(h.state.shutdowns, 1);
-        } finally { await h.dispose(); }
-    });
-}
+        }
+        assert.deepEqual(h.workers.map(w => w.id), ["first", "accepted"]);
+        for (let n = 0; n < 6 && h.runtime.running; n++) await h.advance();
+        assert.equal(h.runtime.running, false);
+        assert.deepEqual(h.requests, []);
+        assert.ok(h.logs.some(l => l.message.includes("1 waiting for Discord to accept new quests again")));
+    } finally { await h.dispose(); }
+});
 test("userscript retains its opt-in batch delay without opening another worker", async () => {
     const q = [fakeQuest("first", "game"), fakeQuest("next", "video", false)];
     const h = fixture(q, undefined, true);

@@ -161,6 +161,13 @@ test("a run that farmed one quest and skipped another reports both and keeps the
     assert.match(summary.line, /1 skipped because this client cannot drive them/);
 });
 
+test("quests waiting out an enrollment block keep the run off the all-completed line", () => {
+    const summary = summarizeRun(outcomesOf(), 2);
+
+    assert.equal(summary.playDone, false);
+    assert.equal(summary.line, "Nothing left to run. 2 waiting for Discord to accept new quests again.");
+});
+
 test("a run with nothing to report keeps the original completion line", () => {
     const summary = summarizeRun(outcomesOf());
 
@@ -211,16 +218,15 @@ test("a filter recorded after a completion never overwrites it", () => {
     assert.equal(summarizeRun(outcomesOf(["q1", "completed"], ["q1", "filtered"])).finished, 1);
 });
 
-// Issue #95: several quests that are the same game can progress together because Discord credits
-// the enrolled quests of a game while it runs. The run announces that so it does not read
-// as the concurrency limit being bypassed.
+// Issue #95: quests that are the same game run in one session, so several progress under a limit
+// of one. The run announces that so it does not read as the limit being bypassed.
 const game = (appId: string | number, name: string) => ({ appId, name, type: "GAME" });
 
 test("same-game quests produce one line naming the count", () => {
     const lines = summarizeSharedGameQuests([game(100, "Clean Crew"), game(100, "Clean Crew"), game(100, "Clean Crew")]);
     assert.equal(lines.length, 1);
     assert.match(lines[0], /^3 "Clean Crew" quests are the same game/);
-    assert.match(lines[0], /drives one at a time/);
+    assert.match(lines[0], /count as one game/);
 });
 
 test("distinct games never share, and a lone quest says nothing", () => {

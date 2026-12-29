@@ -4,13 +4,13 @@ A [Vencord](https://vencord.dev) userplugin port of [Orion](../README.md), the a
 
 > **Userplugin only.** Will not be accepted upstream into Vencord, which does not accept plugins that automate Discord features. Install manually as a third-party userplugin.
 
-> **Desktop client only.** Same hard limit as the userscript: Discord's internal Flux stores only exist in the desktop client (Stable, PTB, Canary). Vencord on web/mobile won't work for this plugin.
+> **Desktop client only, and not Phoenix.** Same hard limit as the userscript: Discord's internal Flux stores only exist in the Electron desktop client (Stable, PTB, Canary). Vencord on web/mobile won't work for this plugin, and Vencord does not load in Phoenix, the native client Discord started rolling out in December 2026. Switch back under User Settings, search for Phoenix, or use the [Phoenix build](../README.md#quick-start-phoenix).
 
 ---
 
 ## Status
 
-**Functional, in sync with userscript v4.11.7.** Quest enrollment, all five task handlers (`VIDEO` / `GAME` / `STREAM` / `ACTIVITY` / `ACHIEVEMENT`), traffic queue with backoff, RunStore patching, and auto-claim are ported. A `/orion` slash command provides start / stop / status from any Discord channel, plus Vencord-only pause / resume controls.
+**Functional, in sync with userscript v4.12.0.** Quest enrollment, all five task handlers (`VIDEO` / `GAME` / `STREAM` / `ACTIVITY` / `ACHIEVEMENT`), traffic queue with backoff, RunStore patching, and auto-claim are ported. A `/orion` slash command provides start / stop / status from any Discord channel, plus Vencord-only pause / resume controls.
 
 **ACHIEVEMENT auto-bypass, confirmed working.** The userscript can run the OAuth2 authorize flow but Discord's renderer CSP blocks the final POST to `*.discordsays.com`. This plugin includes a native module (`native.ts`) that runs those POSTs in the Electron main process, where CSP doesn't apply. Verified against a live `ACHIEVEMENT_IN_ACTIVITY` quest after the user passed age verification. Quests that are still age-gated (HTTP 403 code 50165 from `/proxy-tickets`) still skip; everything else now completes without launching the activity manually.
 
@@ -114,8 +114,8 @@ Exposed in Vencord's plugin settings UI. Persisted via Vencord's `DataStore`.
 | Try to claim reward | `false` | `RUNTIME.autoClaim` (picker toggle) |
 | Hide activity | `false` | `CONFIG.HIDE_ACTIVITY`. Both turn Discord's own `status.showCurrentGame` off while quests run and restore it on stop. Needs `UserSettingsAPI`, which the plugin declares as a dependency. |
 | Play session tail | `2` | `CONFIG.PLAY_SESSION_TAIL_MIN`. Minutes a finished game quest keeps its spoofed process, randomised between 40% and 100% of the value, `0` to drop it on the heartbeat that crossed the target. Extends presence only: Discord ends the quest heartbeat itself on completion. |
-| Game concurrency | `1` | inferred from `runConcurrent(queues.game, 1)` |
-| Video concurrency | `2` | inferred from `runConcurrent(queues.video, 2)` |
+| Game concurrency | `1` | Games running at once, one in the userscript. Quests of the same game share one play session and count once. |
+| Video concurrency | `2` | Videos running at once, two in the userscript. |
 | Play sound | `false` | `RUNTIME.playSound` (picker toggle) |
 | Verbose logging | `false` | (debug logs). Raises Orion's debug messages to info level so they appear without switching the console to Verbose. |
 
@@ -131,6 +131,7 @@ discord-quest-completer/
 ├── settings.ts   # Vencord settings schema
 ├── orion.ts      # store loading, main cycle loop, dashboard registry
 ├── taskControl.ts     # per-quest task generations, cancellation and scoped cleanup
+├── gameSession.ts     # one fake process shared by the quests of a game
 ├── questTarget.ts     # pause/resume quest target resolution
 ├── questConfig.ts     # taskConfigV2 / legacy task helpers
 ├── heartbeatWatchdog.ts  # when a GAME/STREAM task stops waiting on Discord

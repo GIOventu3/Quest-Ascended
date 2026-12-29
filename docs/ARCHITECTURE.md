@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes how Orion is structured internally. It is intended for contributors and the curious, not as a user guide. Last reviewed against `index.js` **v4.11.7**.
+This document describes how Orion is structured internally. It is intended for contributors and the curious, not as a user guide. Last reviewed against `index.js` **v4.12.0**.
 
 ## High-level overview
 
@@ -34,6 +34,7 @@ OrionQuest/
 │
 │   # Vencord-free logic, extracted so it can be unit tested (see tests/ below)
 ├── taskControl.ts                 # per-quest generations, cancellation, cleanup registry
+├── gameSession.ts                 # one fake process shared by the quests of a game
 ├── schedulerMetadata.ts           # lane assignment + the scheduler snapshot companions read
 ├── heartbeatWatchdog.ts           # when to give up on a GAME/STREAM quest
 ├── questConfig.ts                 # task selection, blockers, run summaries
@@ -43,6 +44,11 @@ OrionQuest/
 ├── accountIdentity.ts             # "different account" vs "identity not readable yet"
 ├── companionEvents.ts             # structured event bus for companion plugins
 ├── types.ts  ├── util.ts
+│
+├── phoenix/                       # the build for Discord Phoenix, see Phoenix build below
+│   ├── index.ts                   # entry: the /orion command, the first quest list, unload
+│   ├── host.ts                    # stands in for Vencord and Discord's stores
+│   └── globals.ts                 # browser globals Sunbird's runtime does not have
 │
 ├── tests/                         # node:test suites for the modules above.
 │                                  # `npx tsx@4 --test tests/*.test.ts`, no Vencord needed.
@@ -54,7 +60,8 @@ OrionQuest/
 │   │   ├── orion-relay.ps1  ├── orion-relay.py  ├── start-relay.cmd  └── README.md
 │   ├── orion-vencord-bundle/      # non-tech installer, copies a prebuilt Vencord over an install
 │   ├── orion-devbuild-installer/  # non-tech installer, builds Vencord from source + auto-update
-│   ├── package-release.ps1        # builds the release zips
+│   ├── package-release.ps1        # builds every release asset
+│   ├── build-phoenix.mjs          # bundles phoenix/ into orion-phoenix.js and its index
 │   └── tests/                     # PowerShell regression tests for the installers
 └── .github/
     └── workflows/                 # CI: userscript lint/syntax, unit tests, Vencord plugin build
@@ -154,7 +161,7 @@ The log line carries the task keys the quest offered, because "Unknown task type
 
 The plugin's Orb-only setting (`orbQuestsOnly`, [#93](https://github.com/nyxxbit/discord-quest-completer/issues/93)) skips too, but deliberately not through `questBlocker`. Every `questBlocker` reason is fixed for the life of a run, which is what makes skipping safe; Orb-only is a preference the user can turn off mid-run, so treating it as permanent would strand quests the user just asked for. It is checked in the cycle right after the guards that skip a quest holding a live control, so turning it on never touches a quest already running, and a quest counts as paying Orbs when any reward entry carries them, through the same `questOrbReward` the payout line uses, since a quest can list an in-game item ahead of its Orbs. A left-out quest gets its own `filtered` outcome rather than `blocked`: `blocked` prints "cannot drive them", which is false here, and recording nothing would let a run whose every quest paid no Orbs end on the completion line with the done sound. Turning the setting off calls `retryOrbFilterSkipped`, the counterpart of the achievement bypass's `retryConsentSkipped`, which drops those quests from the skip set and their outcomes so the next cycle picks them up. The console line ends in "Skipping it for the rest of this run." because that is what QuestUI's parser matches to file a `[Quest]` line as a blocked quest and pair it with the structured `quest.blocked` event instead of logging it twice.
 
-The userscript carries the same helper, and there it is mostly insurance. Its quest picker drops a quest with no task config, no detectable type, or a desktop-only type before the list is ever shown ([`index.js`](../index.js), the `quests.forEach` that builds `items`), and the run loop only looks at quests the picker returned. So on that side only the target and application-id reasons can reach the log today. The plugin has no picker, which is why #78 was a plugin report.
+The userscript carries the same helper. The quest picker still excludes quests with no task config, no detectable type, or a desktop-only type before selection, but logs the reasons and shows an expandable list for unsupported quests alongside the existing desktop-only notice. When every quest is excluded, the explanation remains visible until the picker is closed. The run loop still only sees the selected quests, so the scheduler and supported task types are unchanged. The plugin has no picker and continues to log blockers in its run loop.
 
 ### What the 90 second watchdog is counting
 
@@ -209,7 +216,7 @@ It is not the only egress point, and an earlier revision of this document was wr
 
 | through the queue | direct |
 | --- | --- |
-| `POST /quests/{id}/enroll` | `GET /applications/public` (game metadata, and the same lookup inside the bypass) |
+| `POST /quests/{id}/enroll` | `GET /games` (the game's name and executables), `GET /applications/public` (the app's name, inside the bypass) |
 | `POST /quests/{id}/heartbeat` | `POST /quests/{id}/claim-reward` |
 | `POST /quests/{id}/video-progress` | the whole OAuth chain: `GET`/`DELETE /oauth2/tokens`, `POST /oauth2/authorize`, `POST /applications/{id}/proxy-tickets` |
 | | the raw `fetch()` calls to the local relay and to `*.discordsays.com` |
@@ -224,7 +231,8 @@ Every long-running subscription (Dispatcher events, safety timers, patched store
 
 All already in code, not proposals:
 
-- **JIT enrollment** (v4.4): quests enrolled one at a time right before execution. Both engines can turn it off (`autoEnroll`), which leaves quests you have not accepted untouched and pending until you accept them in Discord yourself.
+- **JIT enrollment** (v4.4): quests are accepted right before execution, not when they are found. Quests of one game start together, since they share its play session. Both engines can turn it off (`autoEnroll`), which leaves quests you have not accepted untouched and pending until you accept them in Discord yourself.
+- **Enrollment block**: when Discord stops accepting new quests on an account, the quest list carries `quest_enrollment_blocked_until`. It covers accepting and nothing else, accepted quests keep earning credit through it, so both engines read it on every scan, keep running what is accepted, leave the rest alone and report the date.
 - **Randomized intervals**: every polling/heartbeat loop uses `rnd(min,max)` ranges.
 - **Realistic PIDs** for injected games (multiples of 4).
 - **Natural video timestamps**: 6-decimal float seconds, cadence `rnd(7000,9500)`ms, which is Discord's own player loop rather than a faster one.
@@ -242,7 +250,8 @@ All already in code, not proposals:
 
 ## Compatibility
 
-- **Discord Desktop** (Stable, PTB, Canary). Stable needs Vencord for store discovery (issue #20).
+- **Discord Desktop** (Stable, PTB, Canary), on the Electron client. Stable needs Vencord for store discovery (issue #20).
+- **Phoenix**: Discord's native Rust client has no `app.asar` for Vencord to patch and no JavaScript to hook. Orion runs there only as a Sunbird plugin, described in [Phoenix build](#phoenix-build). The launcher picks the client from `distribution` in `%LOCALAPPDATA%\Discord*\launcher_settings.toml`, and a patched `app-*` folder can still sit beside Phoenix, so an install only counts once that key is back on `app`. Vencord's installer does that for the devbuild, `INSTALL.cmd` does it for the bundle, and Vencord's `BlockPhoenix` plugin keeps it there.
 - **Browsers / script-injection mobile browsers**: web-compatible quests only; `GAME`/`STREAM` are filtered out via `SYS.IS_DESKTOP`.
 - **Vesktop / Equibop**: treated like a browser for `GAME`/`STREAM`. The plugin gates on `IS_DISCORD_DESKTOP` alone, because Discord answers a Vesktop session's `PLAY_ON_DESKTOP` heartbeat with 401, code 40001 (#103), even though the running-game spoof installs fine there.
 - **ACHIEVEMENT bypass on Desktop**: needs the relay or the Vencord plugin (CSP can't be escaped from the renderer alone). On web Discord the direct fetch works.
@@ -296,11 +305,30 @@ lifecycle messages that exist before the `Logger` does, and no companion should 
 
 See `CONTRIBUTING.md` in the repo root.
 
+### Phoenix build
+
+`tools/build-phoenix.mjs` bundles the plugin as it is, with every Vencord import pointed at `phoenix/host.ts`. There is no second engine: `orion.ts`, `tasks.ts` and `index.tsx` are the same files, and the host gives them a dispatcher, a quest store fed by the API replies, and `RestAPI` on top of Sunbird's `phoenix.discord`.
+
+What differs is who sends the quest heartbeat. In Electron the engine puts a fake game in `RunningGameStore` and Discord's own manager sends the beats. Phoenix has no store to put it in, so the host listens to the same `RUNNING_GAMES_CHANGE` the patcher dispatches and sends `/quests/{id}/heartbeat` itself, once a minute for every accepted quest of that game, and a terminal one when the game comes down.
+
+Sunbird runs plugins in QuickJS with a frozen `globalThis`, so timers, `console` and `AbortController` are injected by esbuild from `phoenix/globals.ts` instead of being added there. Sliders become lists, because Sunbird 0.8.9 takes the client down when one settings page holds two sliders or two number fields.
+
+Sunbird installs the plugin from the `external.json` of our latest release, whichever that is. Every release has to carry it, or Phoenix users lose both the install and the updates; `package-release.ps1` builds it with the rest.
+
 ### Run-owned scheduler lanes
 
 The plugin scans QuestStore independently of worker settlement. Each lane owns its queue, live worker slots and startup stagger across scans; enrollment while another quest is active can enter an available slot on the next scan without restarting the engine. Queued tasks re-read their current store entry, task identity and account restrictions at launch, so work that completed, expired, became ineligible or changed during the wait is not dispatched from a stale snapshot. A suspension or enrollment block that appears between scans prevents another queued worker from starting; the next scan performs the normal engine stop. Lane membership checks generation ownership only; the dispatch gate checks account identity and releases ineligible reservations. This distinction prevents a temporary account mismatch observed by a lane (before the next scan or UserStore notification) from stranding a QUEUE row with an unstarted generation. Existing task generations remain the authority for deduplication and cancellation, and a lane's limit is captured when it becomes active until it drains. Stop closes both pools, and stale lane metadata tokens cannot clear a replacement run. Completion waits for live lanes to settle before summarizing. The userscript mirrors the lane mechanism with a run-local reservation set and retains its explicit opt-in inter-batch delay semantics. No request cadence or concurrency defaults change.
 
+What a game slot holds is a play session, not a quest. Quests of the same application share one session: one metadata request, one fake process, one pid, and one slot out of `gameConcurrency`. Running them one after the other cost a process each and still left the first one unfinished, because Discord credits the accepted quests of an app in turns for as long as any process of that app is up. The session owns the process rather than counting who added it, so a quest that is paused, or fails, while the metadata is still loading cannot take the process away from the others. It comes down when the last quest leaves. The play session tail belongs to the session too: there is one, it counts from the last completion, and a quest that joins while it runs cancels it, since the game is being played again. A quest found by a later scan joins the session that is already up instead of queueing behind it.
+
+Discord decides which quests get a heartbeat when its list of running games changes, not when a quest is accepted. A quest accepted while its game is already up would wait for a heartbeat that never comes, so the session announces the same process again when a quest joins, as an empty change. The 25 minute limit counts from a quest's last credit, since one waiting its turn is healthy long after 25 minutes.
+
+In the scheduler snapshot the `game` lane counts sessions in both `running` and `waiting`, the unit `limit` is in, while `quests` still lists every quest. The two can differ by design, and a counter is never larger than the number of quests in that state.
+
 Idle scans are debug-only. Normal cycle start, processing and completion events describe scans submitting new work; empty scans do not emit those companion events. Errors, restriction warnings, run summaries and the userscript's configured delay notices remain visible.
+### Optional companion quest exclusions (Vencord plugin)
+
+`setExcludedQuests(accountId: string, questIds: readonly string[]): boolean` synchronously replaces the complete in-memory exclusion policy for the currently confirmed account. An empty array clears it; malformed input, a different/unknown account, or a reentrant replacement is rejected. The policy is independent of manual pause intent, applies before selection and resume, and cancels queued/active generations using the existing cleanup and settlement rules. A started generation retains ownership until its work settles. Cancellation prevents subsequent task-owned work but cannot recall a request Discord already received. The account is checked again immediately before applying the validated replacement and before acknowledging it. Removing an exclusion restores eligibility only: it does not start a stopped engine or clear a manual pause. Engine Stop/Start preserves the policy; account change and plugin disable clear it. Duplicate account notifications are idempotent once the new identity is reconciled. Cancellation and release hold the generation reservation across synchronous abort/cleanup callbacks, and a callback cannot retire or drain the same generation recursively. A companion that withdraws its policy while Orion stays enabled must explicitly send an empty replacement. No userscript or companion dependency is introduced.
 
 ### Run lifecycle ownership
 

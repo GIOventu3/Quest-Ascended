@@ -25,17 +25,19 @@ function rng(seed: number) {
 for (const seed of [1, 7, 19, 42, 93, 123, 256, 1024, 65535, 99991, 0x12345678, 0x9e3779b9]) {
     test(`seeded lifecycle stress: seed=${seed}`, async () => {
         const pick = rng(seed);
-        const quests = Array.from({ length: 8 }, (_, i) => fakeQuest("q" + i, i % 2 ? "game" : "video", i < 2));
+        const quests = Array.from({ length: 8 }, (_, i) => fakeQuest("q" + i, i % 2 ? "game" : "video", i < 2, "app" + i % 4));
+        const appOf = (id: string) => "app" + Number(id.slice(1)) % 4;
         const h = createOrionHarness(quests);
         const finished = new Set<(typeof h.starts)[number]>();
 
+        const excluded = new Set<string>();
         const trace: string[] = [];
         try {
             await h.start();
             for (let step = 0; step < 96; step++) {
                 const q = quests[pick(quests.length)];
                 const workers = h.starts.filter(w => !finished.has(w));
-                const action = pick(10);
+                const action = pick(11);
                 trace.push(`${step}:${action}:${q.id}`);
                 switch (action) {
                     case 0:
@@ -77,6 +79,11 @@ for (const seed of [1, 7, 19, 42, 93, 123, 256, 1024, 65535, 99991, 0x12345678, 
                         h.state.account = "A";
                         break;
 
+                    case 10:
+                        if (excluded.has(q.id)) excluded.delete(q.id);
+                        else excluded.add(q.id);
+                        assert.equal(h.engine.setExcludedQuests("A", [...excluded]), true);
+                        break;
                 }
                 await flush();
                 for (let n = 0, count = 1 + pick(3); n < count; n++) await h.advance();
@@ -94,9 +101,18 @@ for (const seed of [1, 7, 19, 42, 93, 123, 256, 1024, 65535, 99991, 0x12345678, 
                     assert.ok(facts.running >= 0 && facts.waiting >= 0);
                     assert.ok(facts.limit === null ? facts.running === 0 : facts.running <= facts.limit, "lane exceeds its captured limit");
                     const actual = active.filter(w => (Number(w.id.slice(1)) % 2 ? "game" : "video") === lane);
-                    assert.equal(actual.length, facts.running, "scheduler facts differ from active mocked workers");
+                    // Quests of one game share a slot, a video has its own.
+                    const slots = new Set(actual.map(w => lane === "game" ? appOf(w.id) : w.id));
+                    assert.equal(slots.size, facts.running, "scheduler facts differ from active mocked workers");
+                    if (lane === "game") {
+                        assert.deepEqual(h.processes.map(game => game.id).sort(), [...slots].sort(), "processes differ from the games being played");
+                    }
                 }
 
+                for (const id of excluded) {
+                    assert.equal(h.engine.isQuestExcluded(id), true);
+                    assert.ok(!active.some(w => w.id === id), "excluded generation remains active: " + id);
+                }
                 assert.deepEqual(h.requests, [], "stress must not issue network requests");
             }
         } catch (error) {

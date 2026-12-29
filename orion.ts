@@ -12,15 +12,16 @@
 
 import { SettingsStore } from "@api/Settings";
 import { Logger } from "@utils/Logger";
-import { findByProps, findStore } from "@webpack";
+import { find, findByProps, findStore } from "@webpack";
 import { FluxDispatcher, RestAPI } from "@webpack/common";
 
 import { isConfirmedDifferentAccount } from "./accountIdentity";
 import { COMPANION_EVENT_CODES, companionFailure, emitCompanionEvent } from "./companionEvents";
+import type { GameSeat, GameSession } from "./gameSession";
 import { setAchievementBypassHook, setOrbQuestsOnlyHook } from "./hooks";
 import { Patcher } from "./patcher";
 import { questBlocker, recordOutcome, selectQuestTaskConfig, summarizeRun, summarizeSharedGameQuests, taskEntries } from "./questConfig";
-import { orbBalance, questOrbReward } from "./questRewards";
+import { isPremiumFeatureModule, orbBalance, questOrbReward } from "./questRewards";
 import { createSchedulerLane, type ScheduledTask } from "./schedulerLane";
 import { type SchedulerLane, schedulerLaneForTaskType, schedulerMetadata, type SchedulerSnapshot, type SchedulerTaskView } from "./schedulerMetadata";
 import { settings } from "./settings";
@@ -118,6 +119,7 @@ let accountResetInProgress = false;
 let dashboardDispatchDepth = 0;
 let stopQueued = false;
 let stoppingRun = false;
+let replacingExclusions = false;
 
 function retryableHttpStatus(error: any): boolean {
     const status = error?.status ?? error?.statusCode ?? error?.httpStatus;
@@ -187,6 +189,7 @@ function schedulerTaskViews(): SchedulerTaskView[] {
             lane,
             active: control.active,
             started: control.started,
+            slot: control.slot,
         });
     }
     return views;
@@ -225,12 +228,18 @@ export function getVirtualCurrencyStore(): any {
  */
 export function canUseMoreQuestOrbs(): boolean {
     try {
-        if (!premiumFeatures) premiumFeatures = findByProps("canUseMoreQuestOrbs", "canUseShopDiscounts");
         const user = getUserStore()?.getCurrentUser?.();
-        return user != null && premiumFeatures?.canUseMoreQuestOrbs?.(user) === true;
-    } catch {
-        return false;
-    }
+        if (!user) return false;
+        if (!premiumFeatures) premiumFeatures = find(isPremiumFeatureModule, { isIndirect: true });
+        if (!isPremiumFeatureModule(premiumFeatures)) {
+            premiumFeatures = null;
+            return false;
+        }
+        const result = premiumFeatures.canUseMoreQuestOrbs(user);
+        if (typeof result === "boolean") return result;
+    } catch { }
+    premiumFeatures = null;
+    return false;
 }
 
 /**
@@ -282,6 +291,7 @@ function emitDashboard(): void {
 
 function setEntry(id: string, partial: Partial<DashboardEntry> & { name: string; type: TaskType; cur: number; max: number; status: string; }): void {
     if (!RUNTIME.running && (partial.status === "RUNNING" || partial.status === "QUEUE")) return;
+    if (taskControls.isExcluded(id) && (partial.status === "RUNNING" || partial.status === "QUEUE" || partial.status === "PENDING")) return;
 
     const prev = dashboard.get(id) ?? { id, claimable: false, actionRequired: null, reason: null } as DashboardEntry;
     const carried = partial.status === "FAILED" || "reason" in partial ? {} : { reason: null };
@@ -297,8 +307,8 @@ function removeEntry(id: string): void {
 /** Clear every object owned by the previous Discord account without observer re-entry. */
 export function resetForAccountChange(): void {
     if (accountResetInProgress) return;
-    // A companion read may have reconciled the transition before the UserStore
-    // notification arrives. A duplicate cannot tear down the new session.
+    // A companion read or API call may have reconciled the transition before the
+    // UserStore notification arrives. A late duplicate must not clear the new session.
     const current = getCurrentUserId();
     if (current !== null && current === sessionOwnerUserId) return;
     accountResetInProgress = true;
@@ -316,6 +326,7 @@ export function resetForAccountChange(): void {
         // mismatch and recursively enter this teardown while patcher/stores were still live.
         sessionOwnerUserId = null;
         taskControls.clearPaused();
+        taskControls.clearExcluded();
         dashboard.clear();
 
         if (RUNTIME.running || activeRuntime || patcher || stores) stopOrion();
@@ -353,6 +364,42 @@ export function isEngineRunning(): boolean {
 
 export function getLastRunOutcome(): string | null {
     return lastRunOutcome;
+}
+
+/** Optional companion policy, scoped to the currently confirmed Discord account.
+ * A synchronous true acknowledges a complete replacement, not a queued request. */
+export function setExcludedQuests(accountId: string, questIds: readonly string[], ownsPluginLifecycle: () => boolean = () => true): boolean {
+    if (!ownsPluginLifecycle() || replacingExclusions || accountResetInProgress || !accountId || getCurrentUserId() !== accountId) return false;
+    replacingExclusions = true;
+    try {
+        if (reconcileSessionAccount() !== accountId || getCurrentUserId() !== accountId) return false;
+        const ownsPolicy = () => ownsPluginLifecycle() && !accountResetInProgress
+            && getCurrentUserId() === accountId && sessionOwnerUserId === accountId;
+        const result = taskControls.replaceExcluded(questIds, logTaskCleanupError, ownsPolicy);
+        if (result === null || !ownsPolicy()) return false;
+        if (result === "changed") {
+            // Exclusion is not a manual pause. Retire only nonterminal work rows, retaining
+            // an existing PAUSED row so Unignore never erases the user's pause intent.
+            for (const [id, entry] of dashboard) {
+                if (taskControls.isExcluded(id) && (entry.status === "QUEUE" || entry.status === "RUNNING" || entry.status === "PENDING")) {
+                    dashboard.delete(id);
+                }
+            }
+            emitDashboard();
+        }
+        return ownsPolicy();
+    } finally {
+        replacingExclusions = false;
+    }
+}
+
+/** Plugin disable ends the companion policy lifetime; engine Stop alone does not. */
+export function clearExcludedQuests(): void {
+    taskControls.clearExcluded();
+}
+
+export function isQuestExcluded(questId: string): boolean {
+    return reconcileSessionAccount() !== null && taskControls.isExcluded(questId);
 }
 
 export function isQuestPaused(questId: string): boolean {
@@ -716,8 +763,11 @@ async function mainLoop(
     // Stop owns the pools, including queued closures and delayed pumps from this run.
     if (!isRunActive(runId, runRuntime)) return;
     runRuntime.cleanups.add(() => { lanes.game.close(); lanes.video.close(); });
+    // The play session each game is in, or was last in, by application id.
+    const sessions = new Map<string, GameSession>();
 
     let loopCount = 1;
+    let blockReported = false;
     while (isRunActive(runId, runRuntime)) {
         try {
             const currentUserId = getCurrentUserId();
@@ -749,23 +799,26 @@ async function mainLoop(
                 break;
             }
 
+            const all = getQuestsArray(runStores.QuestStore);
+            const runnable = runTasks.activeQuests(all);
+            const activeIds = new Set(runnable.map(q => q.id));
+            // The block refuses new enrollments and nothing else: accepted quests keep earning
+            // credit through it, so only the ones not accepted yet are left out.
             const blockedUntil = enrollmentBlockedUntil(runStores.QuestStore);
-            if (blockedUntil) {
-                logger.error(`[System] Discord has blocked quest enrollment on this account until ${blockedUntil.toLocaleString()}. Stopping instead of retrying.`);
-                lastRunOutcome = `Discord has blocked quest enrollment on this account until ${blockedUntil.toLocaleString()}, so nothing was started.`;
+            const active = blockedUntil ? runnable.filter(q => q.userStatus?.enrolledAt) : runnable;
+            const waiting = runnable.length - active.length;
+            if (blockedUntil && waiting && !blockReported) {
+                blockReported = true;
+                const reason = `Discord is not letting this account accept new quests until ${blockedUntil.toLocaleString()}. ${waiting} quest(s) wait for that; the ones already accepted keep running.`;
+                logger.warn(`[System] ${reason}`);
                 emitCompanionEvent({
                     code: COMPANION_EVENT_CODES.SYSTEM_ENROLLMENT_BLOCKED,
                     category: "system",
-                    level: "error",
-                    message: `Discord has blocked Quest enrollment on this account until ${blockedUntil.toLocaleString()}; Orion is stopping.`,
-                    reason: lastRunOutcome,
+                    level: "warning",
+                    message: reason,
+                    reason,
                 });
-                break;
             }
-
-            const all = getQuestsArray(runStores.QuestStore);
-            const active = runTasks.activeQuests(all);
-            const activeIds = new Set(active.map(q => q.id));
 
             for (const id of taskControls.prunePaused(activeIds)) {
                 if (dashboard.get(id)?.status === "PAUSED") removeEntry(id);
@@ -803,7 +856,7 @@ async function mainLoop(
                 // died in a handler, used to read as a finished one. The counts come from what
                 // the run recorded as it went, not from which quests gained completedAt while
                 // it was alive, which cannot tell Orion's work from the user's.
-                const summary = summarizeRun(runRuntime.outcomes);
+                const summary = summarizeRun(runRuntime.outcomes, waiting);
                 logger.info(`[System] ${summary.line}`);
                 emitCompanionEvent({
                     code: COMPANION_EVENT_CODES.SYSTEM_RUN_SUMMARY,
@@ -811,12 +864,13 @@ async function mainLoop(
                     level: summary.failed > 0 ? "warning" : "info",
                     message: summary.line,
                 });
-                if (summary.blocked || summary.filtered || summary.failed) {
+                if (summary.blocked || summary.filtered || summary.failed || waiting) {
                     const parts: string[] = [];
                     if (summary.finished) parts.push(`${summary.finished} quest(s) finished`);
                     if (summary.blocked) parts.push(`${summary.blocked} were skipped because this client cannot drive them`);
                     if (summary.filtered) parts.push(`${summary.filtered} were left out because they pay no Orbs`);
                     if (summary.failed) parts.push(`${summary.failed} failed`);
+                    if (blockedUntil && waiting) parts.push(`${waiting} quest(s) wait until ${blockedUntil.toLocaleString()}, when Discord lets this account accept new ones again`);
                     lastRunOutcome = `${parts.join(", ")}.`;
                 } else {
                     lastRunOutcome = loopCount === 1
@@ -828,9 +882,8 @@ async function mainLoop(
             }
 
             const queues: { video: ScheduledTask[]; game: ScheduledTask[]; } = { video: [], game: [] };
-            // Collected alongside the queues so the cycle can point out quests that are the same
-            // game and can progress together (issue #95). Kept separate from ScheduledTask, which
-            // deliberately carries only run/isActive.
+            // Every quest this scan scheduled, which the queues no longer tell: quests of one game
+            // are a single entry there, and one that joins a running session is none.
             const scheduledInfo: { appId: string | number; name: string; type: string; }[] = [];
 
             for (const initialQuest of active) {
@@ -838,7 +891,7 @@ async function mainLoop(
                 if (!isRunActive(runId, runRuntime)) break;
 
                 try {
-                    if (taskControls.isPaused(q.id)) continue;
+                    if (taskControls.isPaused(q.id) || taskControls.isExcluded(q.id)) continue;
                     if (taskControls.get(q.id)) continue;
 
                     const cfg = selectQuestTaskConfig(q.config);
@@ -940,7 +993,7 @@ async function mainLoop(
                     t.generation = control.generation;
                     setEntry(t.id, { name: t.name, type: t.type, cur: 0, max: t.target, status: "QUEUE", actionRequired: null });
 
-                    const executeTask = async () => {
+                    const executeTask = async (seat?: GameSeat) => {
                         if (!isTaskActive(runId, runRuntime, t)) return;
 
                         if (!q.userStatus?.enrolledAt) {
@@ -995,15 +1048,15 @@ async function mainLoop(
                         if (type === "ACHIEVEMENT") return runTasks.ACHIEVEMENT(q, t);
                         if (type === "STREAM") return runTasks.STREAM(q, t);
                         if (type === "ACTIVITY") return runTasks.ACTIVITY(q, t);
-                        return runTasks.GAME(q, t);
+                        return runTasks.GAME(q, t, seat!);
                     };
 
-                    const scheduled: ScheduledTask = {
+                    const scheduled = {
                         // Lane membership is generation ownership, not account eligibility.
                         // A transient different identity must reach the dispatch gate so it can
                         // release its reservation instead of silently disappearing from the lane.
                         isActive: () => isRunActive(runId, runRuntime) && taskControls.isActive(q.id, control.generation),
-                        run: async () => {
+                        run: async (seat?: GameSeat) => {
                             if (!isRunActive(runId, runRuntime) || !taskControls.isActive(q.id, control.generation)) return;
                             const discardQueued = () => {
                                 if (taskControls.get(q.id) !== control || control.started) return;
@@ -1019,9 +1072,9 @@ async function mainLoop(
                                     ? runTasks.detectType(currentConfig, current?.config?.application?.id)
                                     : null;
                                 if (!current || getCurrentUserId() !== runUserId
-                                    || questAccessSuspendedUntil(runStores.QuestStore) || enrollmentBlockedUntil(runStores.QuestStore)
+                                    || questAccessSuspendedUntil(runStores.QuestStore)
                                     || !runTasks.activeQuests([current]).length
-                                    || (!current.userStatus?.enrolledAt && !settings.store.autoEnroll)
+                                    || (!current.userStatus?.enrolledAt && (!settings.store.autoEnroll || enrollmentBlockedUntil(runStores.QuestStore)))
                                     || !currentTask || currentTask.type !== t.type || currentTask.keyName !== t.keyName
                                     || currentTask.target !== t.target || String(currentTask.appId ?? 0) !== String(t.appId)) {
                                     discardQueued();
@@ -1035,7 +1088,7 @@ async function mainLoop(
                             if (!taskControls.markStarted(q.id, control.generation)) return;
                             schedulerMetadata.notify();
 
-                            const work = executeTask().catch(error => {
+                            const work = executeTask(seat).catch(error => {
                                 // A handler exception must not leave a RUNNING/QUEUE tombstone after
                                 // release() removes the control, because the next cycle would then
                                 // skip the quest forever. Cancellation is excluded by liveness, and
@@ -1094,14 +1147,31 @@ async function mainLoop(
                         },
                     };
 
-                    queues[schedulerLaneForTaskType(type)].push(scheduled);
+                    if (type === "GAME") {
+                        const app = String(t.appId);
+                        let session = sessions.get(app);
+                        // Without an active quest the lane has dropped the session, or is about
+                        // to. "0" is a quest that names no application, which matches no other.
+                        if (!session?.isActive() || app === "0") {
+                            session = runTasks.createSession(t.appId, t.name, () =>
+                                isRunActive(runId, runRuntime) && !isConfirmedDifferentAccount(getCurrentUserId(), runUserId));
+                            sessions.set(app, session);
+                            queues.game.push(session);
+                        }
+                        control.slot = session;
+                        session.join(scheduled);
+                    } else {
+                        queues[schedulerLaneForTaskType(type)].push(scheduled);
+                    }
                     scheduledInfo.push({ appId: t.appId, name: t.name, type });
                 } catch (e: any) {
                     if (isRunActive(runId, runRuntime)) logger.error(`[Quest] Error processing ${q.id}: ${e?.message}`);
                 }
             }
 
-            const total = queues.video.length + queues.game.length;
+            // Counted in quests. One that joined a running session is new work with nothing queued.
+            const total = scheduledInfo.length;
+            const games = total - queues.video.length;
             if (total > 0 && isRunActive(runId, runRuntime)) {
                 // Only publish normal cycle events when the scan has new work to submit.
                 logger.info(`[Cycle] Starting loop #${loopCount}...`);
@@ -1111,13 +1181,13 @@ async function mainLoop(
                     level: "info",
                     message: `Submitting new work in Quest scan cycle #${loopCount}.`,
                 });
-                logger.info(`[Cycle] Processing: ${queues.video.length} videos, ${queues.game.length} games.`);
+                logger.info(`[Cycle] Processing: ${queues.video.length} videos, ${games} games.`);
                 for (const note of summarizeSharedGameQuests(scheduledInfo)) logger.info(`[Cycle] ${note}`);
                 emitCompanionEvent({
                     code: COMPANION_EVENT_CODES.CYCLE_PROCESSING,
                     category: "cycle",
                     level: "info",
-                    message: `Cycle #${loopCount} is processing ${queues.video.length} video task(s) and ${queues.game.length} game-lane task(s).`,
+                    message: `Cycle #${loopCount} is processing ${queues.video.length} video task(s) and ${games} game-lane task(s).`,
                 });
                 // Discovery must not await worker settlement: new enrollments may fill an
                 // idle slot even when a previous scan still owns other running generations.

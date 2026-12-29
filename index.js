@@ -3330,4 +3330,3 @@ Updated `index2.js` with `CONFIG.NAME` set to `"Orion Ascended"`, `CONFIG.VERSIO
         setTimeout(() => { window.orionLock = false; }, 1500);
     });
 })();
-```[cite: 2]

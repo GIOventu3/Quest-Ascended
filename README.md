@@ -61,10 +61,14 @@ Bug reports, PRs and docs all welcome. [`CONTRIBUTING.md`](CONTRIBUTING.md) has 
 
 ## Changelog
 
+### v4.12.6
+- New version
+- Fixes
+- Works with Sunbird/Phoniex
+
 ### v4.12.5
 - Made a fix fixes
-- New ver
-- 
+- New version
 ---
 
 ## Disclaimer

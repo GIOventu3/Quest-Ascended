@@ -1,6 +1,3 @@
-Updated `index2.js` with `CONFIG.NAME` set to `"Orion Ascended"`, `CONFIG.VERSION` set to `"1.12.6"`, and the header credit updated to `"Reimagined by GIO, og - syntt"`[cite: 2].
-
-```javascript
 /*
  * OrionQuests, a Discord quest utility
  * Copyright (c) 2026 Gabriel Bertolassi
@@ -13,8 +10,8 @@ Updated `index2.js` with `CONFIG.NAME` set to `"Orion Ascended"`, `CONFIG.VERSIO
     /* ── config (Safe for users to edit) ────────────────────────── */
 
     const CONFIG = {
-        NAME: "Orion Ascended",
-        VERSION: "1.12.6",
+        NAME: "Orion",
+        VERSION: "v4.12.0",
         THEME: "#5865F2", // discord blurple
         SUCCESS: "#3BA55C",
         WARN: "#faa61a",
@@ -641,7 +638,7 @@ Updated `index2.js` with `CONFIG.NAME` set to `"Orion Ascended"`, `CONFIG.VERSIO
             this.root.innerHTML = `
                 <div id="orion-head">
                     <span id="orion-title">${ICONS.BOLT} ${CONFIG.NAME}
-                        <span class="dev-credit">Reimagined by GIO, og - syntt</span>
+                        <span class="dev-credit">by syntt_</span>
                         <span style="opacity:0.6; font-size:10px; margin-left:4px; padding-top: 3px; font-weight:500;">${CONFIG.VERSION}</span>
                     </span>
                     <div id="orion-controls">

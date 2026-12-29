@@ -28,7 +28,7 @@
 param(
     [string] $BundleDist,
     [string] $BundleSource,
-    [string] $VencordRef = '383409e6a6ec9008ee8a7496500f1e75f17824d1',
+    [string] $VencordRef = '39263b01c71bc93d0c31dab5df4d28dfc99f29aa',
     [switch] $SkipBundle
 )
 
@@ -260,7 +260,14 @@ $results = foreach ($n in $targets) {
     Compress-Archive -Path (Join-Path $Tools "$n\*") -DestinationPath $zip -CompressionLevel Optimal
     [pscustomobject]@{ Name = Split-Path $zip -Leaf; Bytes = (Get-Item $zip).Length; SHA256 = (Get-FileHash $zip -Algorithm SHA256).Hash }
 }
-$results += [pscustomobject]@{ Name = 'index.js'; Bytes = (Get-Item $indexJs).Length; SHA256 = (Get-FileHash $indexJs -Algorithm SHA256).Hash }
+
+# ---- 5. the Phoenix plugin, and the index Sunbird installs and updates it from ---
+& node (Join-Path $Tools 'build-phoenix.mjs') $Tools
+if ($LASTEXITCODE -ne 0) { Die "the Phoenix plugin did not build" }
+
+$results += foreach ($file in $indexJs, (Join-Path $Tools 'orion-phoenix.js'), (Join-Path $Tools 'external.json')) {
+    [pscustomobject]@{ Name = Split-Path $file -Leaf; Bytes = (Get-Item $file).Length; SHA256 = (Get-FileHash $file -Algorithm SHA256).Hash }
+}
 
 Write-Host ""
 $results | Format-Table -AutoSize

@@ -22,8 +22,8 @@ Two ways to run it. A single userscript you paste into DevTools, or a Vencord pl
 ## Quick start, Phoenix
 
 1. Install [Sunbird](https://github.com/sunbird-tools/sunbird#install) and open Discord through the shortcut it adds. Sunbird follows specific Discord builds and tells you when yours is newer than the one it knows.
-2. In Discord, open Settings and pick Plugin Catalog under Sunbird Settings. Press the plus button (Add Repository) and type `nyxxbit/discord-quest-completer`. Sunbird warns that it does not review plugins from repositories: confirm, search for `orion-phoenix` and press Install. Sunbird updates it when Discord starts, and right away with Check for Updates and then Apply Updates on the Updater page.
-3. In any chat, run `/orion` with `start`. `status` lists what is running and `stop` ends it.
+2. In Discord, open Settings and pick Plugin Catalog under Sunbird Settings. Press the plus button (Add Repository) and type `GIOventu3/Quest-Ascended`. Sunbird warns that it does not review plugins from repositories: confirm, search for `ascend-phoenix` and press Install. Sunbird updates it when Discord starts, and right away with Check for Updates and then Apply Updates on the Updater page.
+3. In any chat, run `/ascend` with `start`. `status` lists what is running and `stop` ends it.
 
 <details>
 <summary>Read More</summary>

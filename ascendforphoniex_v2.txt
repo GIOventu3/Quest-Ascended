@@ -1,6 +1,6 @@
 // @description Ascend - Discord Quest tools for Phoenix
-// @version 1.0.0
-// @author syntt_ (upstream base)
+// @version 1.2
+// @author GIO (credits: syntt_)
 // @platform desktop
 // @permissions discord messages
 (() => {
@@ -3855,7 +3855,7 @@ ${arg.stack}` : arg));
   }
 
   // index.tsx
-  var PLUGIN_VERSION = "v1.0.0";
+  var PLUGIN_VERSION = "v1.2";
   var enrollmentWatcherArmed = false;
   var enrollmentStartTimer = null;
   var pendingEnrollmentWake = false;
@@ -4154,7 +4154,7 @@ ${await balanceLine()}`;
     // that gap makes the match fail, and the plugin then never appears in its UserPlugins tab,
     // which also takes away its uninstall and update buttons.
     version: PLUGIN_VERSION,
-    authors: [{ name: "syntt_", id: 1419678867005767783n }],
+    authors: [{ name: "GIO" }, { name: "syntt_", id: 1419678867005767783n }],
     dependencies: ["UserSettingsAPI"],
     settings,
     // The QuestStore handler for this Flux event is the same semantic success path Discord's
